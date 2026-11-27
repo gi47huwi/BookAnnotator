@@ -326,3 +326,35 @@ input:focus { outline: 2px solid color-mix(in srgb, var(--sel) 40%, transparent)
 
 #update-banner { position: fixed; top: 56px; left: 50%; transform: translateX(-50%); z-index: 60; display: flex; gap: 10px; align-items: center;
   background: var(--ink); color: var(--paper); padding: 8px 10px 8px 14px; border-radius: 9px; font-size: 13px; box-shadow: 0 6px 24px rgb(0 0 0 / .2); }
+
+/* ---------- speech & thought passages */
+.tk.psg { background: color-mix(in srgb, var(--pc) calc(var(--op-speech) * 20%), transparent); }
+.tk.psg.pb { border-top-left-radius: 4px; border-bottom-left-radius: 4px; }
+.tk.psg.pe { border-top-right-radius: 4px; border-bottom-right-radius: 4px; }
+.tk.psg.sug { background: color-mix(in srgb, var(--pc) calc(var(--op-speech) * 9%), transparent); }
+.tk.psg.th { background: color-mix(in srgb, var(--pc) calc(var(--op-speech) * 9%), transparent);
+  text-decoration: underline wavy color-mix(in srgb, var(--pc) 70%, transparent); text-underline-offset: 4px; text-decoration-thickness: 1px; }
+.tk.psg.unk { --pc: #868e96; }
+.pchip { display: inline-flex; align-items: baseline; gap: 4px; font: 600 10px/1 var(--sans); padding: 3px 6px; margin-right: 3px;
+  border-radius: 9px; color: #fff; background: var(--c); vertical-align: 2px; white-space: nowrap; opacity: calc(var(--op-speech) + .15); }
+.pchip b { font-weight: 700; opacity: .75; letter-spacing: .03em; }
+.pchip.sug { background: transparent; color: var(--c); border: 1px dashed var(--c); padding: 2px 5px; }
+.pchip.th { font-style: italic; }
+.pchip.unk { --c: #868e96; }
+.psg-info { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-top: 4px; }
+.psg-row { display: flex; gap: 6px; align-items: baseline; margin-top: 4px; font-size: 11.5px; }
+.stype-group { display: grid; gap: 2px; }
+.stype-group h3 { margin: 4px 0 2px; font: 600 10px var(--sans); text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+.stype { display: grid; grid-template-columns: 34px 44px 1fr; gap: 6px; align-items: baseline; text-align: left; font: 11.5px var(--sans);
+  border: 0; background: none; color: var(--ink); padding: 3px 5px; border-radius: 6px; cursor: pointer; }
+.stype:hover { background: color-mix(in srgb, var(--ink) 6%, transparent); }
+.stype.on { background: color-mix(in srgb, var(--sel) 16%, transparent); }
+.stype kbd { font-size: 9.5px; justify-self: start; }
+.stype b { font-family: var(--mono); font-size: 11px; }
+.stype span { color: var(--muted); font-size: 11px; }
+.check-row { display: flex; gap: 6px; align-items: center; color: var(--ink); }
+.reader[data-mode="speech"] .tk { cursor: text; }
+.reader[data-mode="speech"], .reader[data-mode="span"], .reader[data-mode="attr"] { user-select: none; -webkit-user-select: none; }
+
+/* ---------- dotted span style (e.g. CLiC suspensions) */
+.tk.dt .w { text-decoration: underline dotted var(--dc); text-decoration-thickness: 2px; text-underline-offset: 5px; }

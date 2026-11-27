@@ -13,7 +13,8 @@ Layer kinds
     token-attr      one value per token          {"values": [...], "detail": [...]?}
                     (the "pos" layer lives in doc.json tokens.pos)
     token-span      labelled token spans         {"spans": [[start, end_excl, label], ...]}
-    sentence-label  speakers per sentence        {"key": "start_tok", "sentences": {start_tok: [ids]}}
+    speech          speech/thought passages      {"spans": [[start, end_excl, "DS:c3", {...}?], ...]}
+                    (see speech.py; text outside passages is narration)
 """
 from __future__ import annotations
 
@@ -57,8 +58,11 @@ ENT_LABELS = ["PERSON", "GPE", "LOC", "FAC", "ORG", "NORP", "DATE", "TIME", "EVE
 LEVELS = ("fixed", "suggestion", "manual")
 
 
+SPAN_KINDS = ("token-span", "speech")  # kinds stored as {"spans": [...]}
+
+
 def allowed_levels(layer: dict) -> tuple[str, ...]:
-    if layer["kind"] == "sentence-label":
+    if layer["kind"] in ("sentence-label", "speech"):
         return ("suggestion", "manual")
     if layer["kind"] == "segmentation":
         return ("fixed", "suggestion")
@@ -70,7 +74,7 @@ def allowed_levels(layer: dict) -> tuple[str, ...]:
 # style: how a span layer is drawn (highlight = background box, text = text colour,
 # underline = coloured bar under the tokens)
 DEFAULT_LAYERS = [
-    {"id": "speech", "name": "Speech / speaker", "kind": "sentence-label", "source": "manual",
+    {"id": "speech", "name": "Speech & thought", "kind": "speech", "source": "manual",
      "level": "suggestion", "visible": True, "opacity": 0.8, "locked": False, "color": "#d9480f"},
     {"id": "quotes", "name": "Quotations", "kind": "token-span", "source": "auto", "style": "text",
      "labels": ["Q"], "visible": True, "opacity": 0.7, "locked": True, "color": "#1c7ed6"},
@@ -82,7 +86,10 @@ DEFAULT_LAYERS = [
      "visible": True, "opacity": 0.5, "locked": True, "color": "#868e96"},
 ]
 # properties the UI may change through PUT /layers
-UI_PROPS = {"visible", "opacity", "locked", "color", "name", "labels", "style"}  # level: own endpoint
+UI_PROPS = {"visible", "opacity", "locked", "color", "name", "labels", "style", "showLabels"}  # level: own endpoint
+
+# how the CLiC layers are drawn (v2: quieter, no label on every span)
+CLIC_STYLES = {"quotes": "text", "suspensions": "dotted", "embedded": "text", "structure": "underline"}
 
 CHARACTER_COLORS = [
     "#e8590c", "#1971c2", "#2f9e44", "#c2255c", "#6741d9", "#0c8599",
@@ -183,7 +190,7 @@ def save_processed(book_id: str, result: dict) -> None:
             l.pop("edited", None)
     _write_json(d / "layers.json", layers)
     if not (d / "layers" / "speech.json").exists():
-        _write_json(d / "layers" / "speech.json", {"key": "start_tok", "sentences": {}})
+        _write_json(d / "layers" / "speech.json", {"spans": [], "prefilled": False})
     if not (d / "characters.json").exists():
         _write_json(d / "characters.json", [
             {"id": NARRATOR, "name": "Narrator", "aliases": [], "color": "#495057"}])
@@ -197,11 +204,26 @@ def get_layers(book_id: str) -> list[dict]:
     with _lock:
         layers = _read_json(book_dir(book_id) / "layers.json", [dict(l) for l in DEFAULT_LAYERS])
     defaults = {l["id"]: l for l in DEFAULT_LAYERS}
+    changed = False
     for l in layers:  # fill fields added in later versions
+        if l["id"] == "speech" and l.get("kind") == "sentence-label":  # v1: speakers per sentence
+            l.update(kind="speech", name="Speech & thought")
+            changed = True
         for k, v in defaults.get(l["id"], {}).items():
             l.setdefault(k, v)
         l.setdefault("status", "ready")
         l.setdefault("level", "fixed" if l.get("source") == "auto" else "manual")
+        if l.get("annotator") == "clic" and not l.get("clic_v2"):
+            key = l["id"].removeprefix("clic_").split("_")[0]
+            l.update(style=CLIC_STYLES.get(key, "underline"), showLabels=False, clic_v2=True)
+            if key == "quotes":  # one quotation layer at a time is enough
+                for other in layers:
+                    if other["id"] == "quotes":
+                        other["visible"] = False
+            changed = True
+    if changed:
+        with _lock:
+            _write_json(book_dir(book_id) / "layers.json", layers)
     return layers
 
 
@@ -292,9 +314,9 @@ class Book:
         if lid == "pos":
             return {"values": self.doc["tokens"]["pos"]}
         if lid not in self._content:
-            default = {"key": "start_tok", "sentences": {}} if lid == "speech" else {}
+            default = {"spans": [], "prefilled": False} if lid == "speech" else {}
             c = _read_json(self.dir / "layers" / f"{lid}.json", default)
-            if lid == "speech":
+            if lid == "speech" and "sentences" in c:  # v1 format, converted by speech.ensure()
                 c = self._migrate_speech(c)
             if "spans" in c:  # older files stored unlabelled [start, end]
                 c["spans"] = [sp if len(sp) > 2 else [sp[0], sp[1], "Q"] for sp in c["spans"]]
@@ -338,16 +360,12 @@ class Book:
         _write_json(self.dir / "layers" / "speech.json", c)
         return c
 
-    def speakers(self, sid: int) -> list[str] | None:
-        return self.content("speech")["sentences"].get(str(self.doc["sentences"]["start_tok"][sid]))
-
     def n_annotated(self) -> int:
-        return len(self.content("speech")["sentences"])
+        """Sentences whose speech annotation is reviewed."""
+        return self.n_reviewed("speech")
 
     # -- review state: set of sentence start tokens reviewed per layer
     def reviewed(self, lid: str) -> set[int]:
-        if lid == "speech":  # a speaker annotation is the review
-            return {int(k) for k in self.content("speech")["sentences"]}
         key = "review:" + lid
         if key not in self._content:
             r = _read_json(self.dir / "layers" / f"{lid}.review.json", {"reviewed": []})
@@ -386,7 +404,11 @@ def book(book_id: str) -> Book:
 
 def count_annotated(book_id: str) -> int:
     """Cheap count for the library view (does not load the book)."""
-    return len(_read_json(book_dir(book_id) / "layers" / "speech.json", {}).get("sentences", {}))
+    d = book_dir(book_id) / "layers"
+    rev = _read_json(d / "speech.review.json")
+    if rev is not None:
+        return len(rev.get("reviewed", []))
+    return len(_read_json(d / "speech.json", {}).get("sentences", {}))  # not yet migrated
 
 
 def lock():

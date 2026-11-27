@@ -2,7 +2,7 @@
 
 Snapshots are dicts with a "type":
     content   layer content (spans / values / speech)
-    seg       sentence arrays + paragraph index + speech
+    seg       sentence arrays + paragraph index + review sets
     review    reviewed-sentence set of one layer
     level     layer level + lock state + (optionally) content
 """
@@ -32,7 +32,7 @@ def _content_snap(b: Book, lid: str) -> dict:
 def _seg_snap(b: Book) -> dict:
     return {"type": "seg", "sentences": copy.deepcopy(b.doc["sentences"]),
             "para_start_sent": list(b.doc["paragraphs"]["start_sent"]),
-            "speech": copy.deepcopy(b.content("speech"))}
+            "reviewed": {lid: set(b.reviewed(lid)) for lid in _review_layers(b)}}
 
 
 # ------------------------------------------------------------ token spans
@@ -142,11 +142,11 @@ def merge_sentences(b: Book, sid: int) -> None:
         del S[k][sid]
     _rebuild_para_index(b)
     b.save_doc()
-    sp = b.content("speech")
-    if str(removed_start) in sp["sentences"]:
-        sp = copy.deepcopy(sp)
-        del sp["sentences"][str(removed_start)]
-        b.save_content("speech", sp)
+    # passages are token spans, so they are unaffected; review marks of the absorbed sentence go
+    for lid in _review_layers(b):
+        rev = b.reviewed(lid)
+        if removed_start in rev:
+            b.save_reviewed(lid, rev - {removed_start})
     _mark_edited(b, "sentences")
 
 
@@ -165,13 +165,7 @@ def move_boundary(b: Book, sid: int, tok: int) -> None:
     old = S["start_tok"][sid]
     S["start_tok"][sid] = tok
     S["end_tok"][sid - 1] = tok
-    # keep the speakers attached to the (moved) sentence
-    sp = b.content("speech")
-    if str(old) in sp["sentences"]:
-        sp = copy.deepcopy(sp)
-        sp["sentences"][str(tok)] = sp["sentences"].pop(str(old))
-        b.save_content("speech", sp)
-    for lid in _review_layers(b):
+    for lid in _review_layers(b):  # review marks follow the moved sentence
         rev = b.reviewed(lid)
         if old in rev:
             b.save_reviewed(lid, (rev - {old}) | {tok})
@@ -180,7 +174,7 @@ def move_boundary(b: Book, sid: int, tok: int) -> None:
 
 
 def _review_layers(b: Book) -> list[str]:
-    return [l["id"] for l in store.get_layers(b.id) if l.get("level") != "fixed" and l["id"] != "speech"]
+    return [l["id"] for l in store.get_layers(b.id) if l.get("level") != "fixed"]
 
 
 SENT_END = {".", "!", "?", "…", ";", ":", "—", "-", "--"}
@@ -211,19 +205,88 @@ def sentence_issue(b: Book, sid: int) -> str | None:
     return None
 
 
-# ------------------------------------------------------------ speech
+# ------------------------------------------------------------ speech passages
 
-def set_speech(b: Book, updates: dict[int, list[str]]) -> None:
-    b.push_undo("speakers", "speech", _content_snap(b, "speech"))
-    sp = copy.deepcopy(b.content("speech"))
-    st = b.doc["sentences"]["start_tok"]
-    for sid, speakers in updates.items():
-        key = str(st[sid])
-        if speakers:
-            sp["sentences"][key] = speakers
-        else:
-            sp["sentences"].pop(key, None)
-    b.save_content("speech", sp)
+def _trim(spans: list[list], start: int, end: int) -> list[list]:
+    """Remove [start, end) from all passages, keeping the parts outside it."""
+    out = []
+    for sp in spans:
+        if sp[1] <= start or sp[0] >= end:
+            out.append(sp)
+            continue
+        if sp[0] < start:
+            out.append([sp[0], start, *sp[2:]])
+        if sp[1] > end:
+            out.append([end, sp[1], *sp[2:]])
+    return out
+
+
+def apply_passage(b: Book, start: int, end: int, type_code: str | None = None,
+                  speaker: str | None = None) -> None:
+    """Set the category and/or speaker for the selection [start, end).
+
+    If the selection is exactly one or more whole passages, only the given
+    field changes. Otherwise a new passage is created over the selection
+    (cutting overlapping passages back); missing fields come from the first
+    overlapped passage, else category DS and speaker unknown."""
+    from .speech import TYPE_CODES, UNKNOWN, make_label, parse_label
+
+    if not 0 <= start < end <= b.doc["n_tokens"]:
+        raise EditError("invalid token range")
+    if type_code is not None and type_code not in TYPE_CODES:
+        raise EditError(f"unknown category {type_code}")
+    if type_code is None and speaker is None:
+        raise EditError("nothing to set")
+    c = copy.deepcopy(b.content("speech"))
+    spans = c.get("spans", [])
+    ov = [sp for sp in spans if sp[1] > start and sp[0] < end]
+    b.push_undo(f"speech {type_code or speaker}", "speech", _content_snap(b, "speech"))
+    if ov and min(sp[0] for sp in ov) == start and max(sp[1] for sp in ov) == end:
+        for sp in ov:
+            t, who = parse_label(sp[2])
+            sp[2] = make_label(type_code or t, speaker or who)
+            del sp[3:]  # edited by hand: the automatic note no longer applies
+    else:
+        t0, w0 = parse_label(ov[0][2]) if ov else ("DS", UNKNOWN)
+        spans = _trim(spans, start, end)
+        spans.append([start, end, make_label(type_code or t0, speaker or w0)])
+    c["spans"] = sorted(spans, key=lambda sp: (sp[0], sp[1]))
+    b.save_content("speech", c)
+
+
+def clear_passages(b: Book, start: int, end: int) -> int:
+    c = copy.deepcopy(b.content("speech"))
+    spans = c.get("spans", [])
+    if not any(sp[1] > start and sp[0] < end for sp in spans):
+        return 0
+    b.push_undo("remove passage", "speech", _content_snap(b, "speech"))
+    c["spans"] = _trim(spans, start, end)
+    b.save_content("speech", c)
+    return 1
+
+
+def replace_speaker(b: Book, old: str, new: str) -> int:
+    """Used when a character is deleted: their passages get `new` as speaker."""
+    from .speech import make_label, parse_label
+
+    c = copy.deepcopy(b.content("speech"))
+    n = 0
+    for sp in c.get("spans", []):
+        t, who = parse_label(sp[2])
+        if who == old:
+            sp[2] = make_label(t, new)
+            n += 1
+    if n:
+        b.push_undo("delete character", "speech", _content_snap(b, "speech"))
+        b.save_content("speech", c)
+    return n
+
+
+def prefill_speech(b: Book, sids: list[int], chars: list[dict], layers: list[dict]) -> int:
+    from .speech import prefill
+
+    b.push_undo("pre-fill passages", "speech", _content_snap(b, "speech"))
+    return prefill(b, sids, chars, layers)
 
 
 # ------------------------------------------------------------ review & level
@@ -265,7 +328,8 @@ def undo(b: Book) -> dict | None:
         b.doc["paragraphs"]["start_sent"] = snap["para_start_sent"]
         b.doc["n_sentences"] = len(snap["sentences"]["start_tok"])
         b.save_doc()
-        b.save_content("speech", snap["speech"])
+        for lid, rev in snap.get("reviewed", {}).items():
+            b.save_reviewed(lid, rev)
     elif t == "content":
         b.save_content(lid, snap["content"])
     elif t == "review":

@@ -21,7 +21,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import annotators, edits, store
+from . import annotators, edits, speech, store
 from .store import NARRATOR, Book
 
 STATIC = Path(__file__).resolve().parent / "static"
@@ -187,70 +187,14 @@ def _sentence_of_token(b: Book, tok: int) -> int:
     return bisect.bisect_right(b.doc["sentences"]["start_tok"], tok) - 1
 
 
-_WORD = re.compile(r"\w")
-
-
 def _norm(s: str) -> str:
     return re.sub(r"[^\w\s]", "", s).strip().lower()
 
 
-def _match_character(cand: str, chars: list[dict]) -> str | None:
-    c = _norm(cand)
-    if not c:
-        return None
-    words = c.split()
-    for ch in chars:
-        for name in [ch["name"], *ch.get("aliases", [])]:
-            n = _norm(name)
-            if not n:
-                continue
-            if c == n or (len(n.split()) == 1 and n in words and len(n) > 2) \
-                    or (" " in n and n in c):
-                return ch["id"]
-    return None
-
-
-def _suggest(b: Book, sid: int, chars: list[dict], prev: list[str] | None) -> dict:
-    """Heuristic speaker suggestion for one sentence."""
-    a, z = _sent_range(b, sid)
-    qmap = b.span_index("quotes")
-    text, T = b.text, b.doc["tokens"]
-    n_quoted = sum(1 for i in range(a, z) if qmap[i] is not None)
-    outside_words = sum(1 for i in range(a, z) if qmap[i] is None
-                        and _WORD.search(text[T["start"][i]:T["end"][i]]))
-    if n_quoted == 0:
-        return {"speakers": [NARRATOR], "reason": "no quotation"}
-    attrib = b.doc["sentences"]["attrib"][sid]
-    who, reason = None, ""
-    for cand in attrib:
-        who = _match_character(cand, chars)
-        if who:
-            reason = f"attributed: “{cand}”"
-            break
-    if who is None and prev:
-        others = [p for p in prev if p != NARRATOR]
-        if others and outside_words == 0:
-            who, reason = others[0], "continues previous speaker"
-    if who is None:
-        return {"speakers": [], "reason": "quotation, speaker unknown"
-                + (f" (candidate: “{attrib[0]}”)" if attrib else "")}
-    speakers = [who] + ([NARRATOR] if outside_words > 0 and who != NARRATOR else [])
-    return {"speakers": speakers, "reason": reason}
-
-
-def _speech_for_range(b: Book, s0: int, s1: int) -> dict:
-    chars = store.get_characters(b.id)
-    out, prev, prev_para = {}, None, None
-    for sid in range(s0, s1):
-        para = b.doc["sentences"]["para"][sid]
-        if para != prev_para:
-            prev = None
-        manual = b.speakers(sid)
-        sug = _suggest(b, sid, chars, prev)
-        out[sid] = {"speakers": manual, "suggestion": sug}
-        prev = manual or sug["speakers"] or prev
-        prev_para = para
-    return out
+def _ensure_speech(b: Book) -> None:
+    """Migrate / pre-fill the speech layer once (see speech.ensure)."""
+    with store.lock():
+        speech.ensure(b, store.get_layers(b.id), store.get_characters(b.id))
 
 
 def _layers_with_stats(b: Book) -> list[dict]:
@@ -266,8 +210,9 @@ def _review_counts(b: Book) -> dict:
             if l.get("level") != "fixed" and l.get("status", "ready") == "ready"}
 
 
-def _ready_layers(book_id: str, kind: str) -> list[dict]:
-    return [l for l in store.get_layers(book_id) if l["kind"] == kind and l.get("status", "ready") == "ready"]
+def _ready_layers(book_id: str, kind) -> list[dict]:
+    kinds = (kind,) if isinstance(kind, str) else tuple(kind)
+    return [l for l in store.get_layers(book_id) if l["kind"] in kinds and l.get("status", "ready") == "ready"]
 
 
 # ------------------------------------------------------------------ books
@@ -324,6 +269,7 @@ def api_book(book_id: str):
     if meta["status"] != "ready":
         return {"meta": meta}
     b = _book(book_id)
+    _ensure_speech(b)
     return {
         "meta": meta,
         "n_pages": len(b.doc["pages"]),
@@ -331,6 +277,7 @@ def api_book(book_id: str):
         "chapters": b.doc["chapters"],
         "layers": _layers_with_stats(b),
         "characters": store.get_characters(book_id),
+        "speech_types": speech.SPEECH_TYPES,
         "n_annotated": b.n_annotated(),
         "can_undo": bool(b.undo_stack),
     }
@@ -339,6 +286,7 @@ def api_book(book_id: str):
 @app.get("/api/books/{book_id}/page/{page}")
 def api_page(book_id: str, page: int):
     b = _book(book_id)
+    _ensure_speech(b)
     with store.lock():
         if not 0 <= page < len(b.doc["pages"]):
             raise HTTPException(404, "page out of range")
@@ -347,10 +295,9 @@ def api_page(book_id: str, page: int):
         attr_layers = [(l["id"], b.content(l["id"]).get("values") or []) for l in _ready_layers(book_id, "token-attr")]
         detail_layers = {l["id"]: b.content(l["id"]).get("detail") for l in _ready_layers(book_id, "token-attr")}
         span_layers = [(l["id"], b.content(l["id"]).get("spans", []), b.span_index(l["id"]))
-                       for l in _ready_layers(book_id, "token-span")]
-        speech = _speech_for_range(b, s0, s1)
+                       for l in _ready_layers(book_id, store.SPAN_KINDS)]
         review_layers = [l["id"] for l in store.get_layers(book_id)
-                         if l.get("level") != "fixed" and l["id"] != "speech" and l.get("status", "ready") == "ready"]
+                         if l.get("level") != "fixed" and l.get("status", "ready") == "ready"]
         review_sets = {lid: b.reviewed(lid) for lid in review_layers}
 
         paragraphs, cur_para = [], None
@@ -365,6 +312,8 @@ def api_page(book_id: str, page: int):
                     k = idx[i]
                     if k is not None:
                         spans[lid] = [k, sp[k][2], sp[k][0] == i, sp[k][1] == i + 1]
+                        if len(sp[k]) > 3 and sp[k][0] == i:  # note on the passage (e.g. why suggested)
+                            spans[lid].append(sp[k][3])
                 toks.append({
                     "i": i,
                     "t": text[T["start"][i]:T["end"][i]].replace("\n", " "),
@@ -377,10 +326,8 @@ def api_page(book_id: str, page: int):
                 paragraphs.append({"id": para, "sentences": []})
                 cur_para = para
             rev = [lid for lid, rs in review_sets.items() if a in rs]
-            if speech[sid]["speakers"]:
-                rev.append("speech")
             paragraphs[-1]["sentences"].append({"id": sid, "start": a, "end": z, "tokens": toks, "rev": rev,
-                                                "issue": edits.sentence_issue(b, sid), **speech[sid]})
+                                                "issue": edits.sentence_issue(b, sid)})
         return {"page": page, "first_sentence": s0, "last_sentence": s1 - 1, "paragraphs": paragraphs,
                 "n_sentences": b.doc["n_sentences"], "can_undo": bool(b.undo_stack)}
 
@@ -452,6 +399,8 @@ def api_add_layer(book_id: str, body: AddLayerIn):
                  "status": "running", "progress": 0.0, "message": "queued", "labels": []}
         if style:
             layer["style"] = style
+        if body.annotator == "clic":  # CLiC regions are frequent: no label on every span
+            layer.update(showLabels=False, clic_v2=True)
         store.add_layer_meta(book_id, layer)
         return layer
 
@@ -462,6 +411,8 @@ def api_add_layer(book_id: str, body: AddLayerIn):
             lid = store.unique_layer_id(book_id, f"{body.annotator}_{o['key']}")
             created.append(new_layer(lid, o["name"], o["color"], o.get("style")))
             targets[o["key"]] = lid
+        if "quotes" in targets and body.annotator == "clic":  # show one quotation layer, not two
+            store.update_layer_meta(book_id, "quotes", visible=False)
     else:
         name = (body.options.get("name") or spec["name"]).strip()
         lid = store.unique_layer_id(book_id, body.annotator if body.annotator == "usas" else name)
@@ -608,7 +559,7 @@ class ReviewIn(BaseModel):
 def api_review(book_id: str, lid: str, body: ReviewIn):
     """Mark sentences (or a whole page) as reviewed / done for a layer."""
     layer = _layer(book_id, lid, editable=True)
-    if layer.get("level") == "fixed" or lid == "speech":
+    if layer.get("level") == "fixed":
         raise HTTPException(400, "this layer has no review state")
     b = _book(book_id)
     with store.lock():
@@ -640,8 +591,8 @@ def api_next_item(book_id: str, lid: str, after_tok: int = -1, after_sent: int =
     """Next/previous annotation item of a layer, book-wide, wrapping around.
 
     token-span      next span (start after `after_tok`)
+    speech          next speech/thought passage
     token-attr      next token with a value (punctuation skipped)
-    sentence-label  next sentence containing a quotation (direct speech)
     segmentation    next sentence boundary
     `label` restricts to labels/values containing it (case-insensitive).
     On suggestion-level layers items in confirmed sentences are skipped."""
@@ -652,7 +603,7 @@ def api_next_item(book_id: str, lid: str, after_tok: int = -1, after_sent: int =
     st = S["start_tok"]
     n_tok, n_sent = b.doc["n_tokens"], b.doc["n_sentences"]
     needle = label.strip().lower()
-    skip_reviewed = layer.get("level") == "suggestion" and lid != "speech"
+    skip_reviewed = layer.get("level") == "suggestion"
     rev = b.reviewed(lid) if skip_reviewed else set()
 
     def open_sentence(sid: int) -> bool:
@@ -662,7 +613,7 @@ def api_next_item(book_id: str, lid: str, after_tok: int = -1, after_sent: int =
         return {"found": True, "sentence": sid, "page": _page_of_sentence(b, sid),
                 "start": a, "end": z, "label": lab, "wrapped": wrapped}
 
-    if layer["kind"] == "token-span":
+    if layer["kind"] in store.SPAN_KINDS:
         spans = b.content(lid).get("spans", [])
         idx = list(range(len(spans)))
         starts = [sp[0] for sp in spans]
@@ -687,13 +638,6 @@ def api_next_item(book_id: str, lid: str, after_tok: int = -1, after_sent: int =
             sid = edits.sentence_of_token(b, i)
             if open_sentence(sid):
                 return found(sid, i, i + 1, v, (i <= after_tok) if step > 0 else (i >= after_tok))
-    elif layer["kind"] == "sentence-label":
-        qmap = b.span_index("quotes")
-        for j in range(1, n_sent + 1):
-            sid = (after_sent + step * j) % n_sent
-            a, z = S["start_tok"][sid], S["end_tok"][sid]
-            if any(qmap[i] is not None for i in range(a, z)):
-                return found(sid, a, z, "", (sid <= after_sent) if step > 0 else (sid >= after_sent))
     elif layer["kind"] == "segmentation":
         for j in range(1, n_sent + 1):
             sid = (after_sent + step * j) % n_sent
@@ -714,54 +658,55 @@ def api_undo(book_id: str):
 
 # ------------------------------------------------------------------ speech layer
 
-class SpeechIn(BaseModel):
-    updates: dict[int, list[str]]
+class PassageIn(BaseModel):
+    op: str                     # "apply" | "clear"
+    start: int
+    end: int                    # exclusive
+    type: str | None = None     # Semino & Short code, e.g. "DS", "FIT"
+    speaker: str | None = None  # character id or "?"
 
 
-@app.put("/api/books/{book_id}/speech")
-def api_speech(book_id: str, body: SpeechIn):
+@app.post("/api/books/{book_id}/speech/passages")
+def api_passages(book_id: str, body: PassageIn):
+    """Create / relabel / remove speech and thought passages."""
     _layer(book_id, "speech", editable=True)
     b = _book(book_id)
+    _ensure_speech(b)
     with store.lock():
-        edits.set_speech(b, body.updates)
+        try:
+            if body.op == "apply":
+                if body.speaker not in (None, speech.UNKNOWN) and \
+                        body.speaker not in {c["id"] for c in store.get_characters(book_id)}:
+                    raise edits.EditError("unknown speaker")
+                edits.apply_passage(b, body.start, body.end, body.type, body.speaker)
+            elif body.op == "clear":
+                edits.clear_passages(b, body.start, body.end)
+            else:
+                raise edits.EditError("op must be apply or clear")
+        except edits.EditError as e:
+            raise HTTPException(400, str(e))
         return _edit_result(b)
 
 
-class AcceptIn(BaseModel):
-    page: int
-    only_narrator: bool = False
+class PrefillIn(BaseModel):
+    page: int | None = None     # None = whole book
 
 
-@app.post("/api/books/{book_id}/speech/accept")
-def api_accept(book_id: str, body: AcceptIn):
-    """Accept suggestions for all unannotated sentences on a page."""
+@app.post("/api/books/{book_id}/speech/prefill")
+def api_prefill(book_id: str, body: PrefillIn):
+    """Suggest passages from quotations (CLiC's if present) for all sentences
+    of a page or the whole book that are not yet confirmed."""
     _layer(book_id, "speech", editable=True)
     b = _book(book_id)
+    _ensure_speech(b)
     with store.lock():
-        s0, s1 = _page_sent_range(b, body.page)
-        updates = {}
-        for sid, v in _speech_for_range(b, s0, s1).items():
-            sug = v["suggestion"]["speakers"]
-            if v["speakers"] is None and sug and (not body.only_narrator or sug == [NARRATOR]):
-                updates[sid] = sug
-        if updates:
-            edits.set_speech(b, updates)
-        return _edit_result(b, accepted=len(updates))
-
-
-@app.get("/api/books/{book_id}/next-unannotated")
-def api_next(book_id: str, after: int = -1, direction: int = 1):
-    """Next (direction=1) or previous (direction=-1) unannotated sentence, wrapping around."""
-    b = _book(book_id)
-    ann = b.content("speech")["sentences"]
-    st = b.doc["sentences"]["start_tok"]
-    n = b.doc["n_sentences"]
-    step = -1 if direction < 0 else 1
-    for k in range(1, n + 1):
-        sid = (after + step * k) % n
-        if str(st[sid]) not in ann:
-            return {"sentence": sid, "page": _page_of_sentence(b, sid)}
-    return {"sentence": None, "page": None}
+        if body.page is not None:
+            s0, s1 = _page_sent_range(b, body.page)
+        else:
+            s0, s1 = 0, b.doc["n_sentences"]
+        layers = store.get_layers(book_id)
+        n = edits.prefill_speech(b, list(range(s0, s1)), store.get_characters(book_id), layers)
+        return _edit_result(b, proposed=n, source=speech.quote_source(b, layers))
 
 
 @app.get("/api/books/{book_id}/locate/{sid}")
@@ -814,15 +759,10 @@ def api_del_char(book_id: str, cid: str):
     chars = [c for c in store.get_characters(book_id) if c["id"] != cid]
     store.save_characters(book_id, chars)
     b = _book(book_id)
+    _ensure_speech(b)
     with store.lock():
-        sp = b.content("speech")
-        st = b.doc["sentences"]["start_tok"]
-        sid_of = {s: i for i, s in enumerate(st)}
-        updates = {sid_of[int(k)]: [x for x in v if x != cid]
-                   for k, v in sp["sentences"].items() if cid in v and int(k) in sid_of}
-        if updates:
-            edits.set_speech(b, updates)
-    return {"ok": True}
+        n = edits.replace_speaker(b, cid, speech.UNKNOWN)  # passages keep their category
+    return {"ok": True, "passages_without_speaker": n}
 
 
 @app.get("/api/books/{book_id}/character-candidates")
@@ -843,24 +783,38 @@ def api_char_candidates(book_id: str, limit: int = 40):
 
 # ------------------------------------------------------------------ export
 
-def _speaker_names(b: Book, sid: int, chars: dict) -> list[str] | None:
-    sp = b.speakers(sid)
-    return [chars.get(x, x) for x in sp] if sp else None
+def _speaker_names(b: Book, sid: int, chars: dict) -> list[str]:
+    who, _ = speech.sentence_speakers(b, sid)
+    return [chars.get(x, "unknown" if x == speech.UNKNOWN else x) for x in who]
+
+
+def _passages(b: Book, sid: int, chars: dict) -> list[dict]:
+    S, T = b.doc["sentences"], b.doc["tokens"]
+    out = []
+    for sp in speech.sentence_speakers(b, sid)[1]:
+        t, who = speech.parse_label(sp[2])
+        out.append({"type": t, "speaker": chars.get(who, "unknown" if who == speech.UNKNOWN else who),
+                    "start_token": sp[0] - S["start_tok"][sid], "end_token": sp[1] - S["start_tok"][sid],
+                    "text": b.text[T["start"][sp[0]]:T["end"][sp[1] - 1]].replace("\n", " ")})
+    return out
 
 
 @app.get("/api/books/{book_id}/export.tsv")
 def api_export_tsv(book_id: str):
     """One token per line, CoNLL-like; one column per layer; sentences separated by blank lines."""
     b = _book(book_id)
+    _ensure_speech(b)
     layers = [l for l in store.get_layers(book_id) if l.get("status", "ready") == "ready"]
     attr = [(l["id"], b.content(l["id"]).get("values") or []) for l in layers if l["kind"] == "token-attr"]
     span = [(l["id"], b.content(l["id"]).get("spans", []), b.span_index(l["id"]))
             for l in layers if l["kind"] == "token-span"]
+    psg, pidx = b.content("speech").get("spans", []), b.span_index("speech")
     chars = {c["id"]: c["name"] for c in store.get_characters(book_id)}
     review_layers = [l["id"] for l in layers if l.get("level") != "fixed"]
 
     def gen():
-        cols = ["sent_id", "tok_id", "token", "lemma", "tag"] + [l for l, _ in attr] + [l for l, _, _ in span] + ["speaker"]
+        cols = (["sent_id", "tok_id", "token", "lemma", "tag"] + [l for l, _ in attr] + [l for l, _, _ in span]
+                + ["speech_type", "speaker"])
         yield "# columns: " + "\t".join(cols) + "\n"
         text, T, S = b.text, b.doc["tokens"], b.doc["sentences"]
         for sid in range(b.doc["n_sentences"]):
@@ -868,7 +822,7 @@ def api_export_tsv(book_id: str):
             speakers = _speaker_names(b, sid, chars)
             spk = "|".join(speakers) if speakers else "_"
             rev = [l for l in review_layers if b.is_reviewed(l, sid)]
-            yield (f"# sent_id = {sid}\n# paragraph = {S['para'][sid]}\n# speaker = {spk}\n"
+            yield (f"# sent_id = {sid}\n# paragraph = {S['para'][sid]}\n# speakers = {spk}\n"
                    f"# reviewed = {','.join(rev) if rev else '_'}\n")
             for i in range(a, z):
                 row = [str(sid), str(i - a + 1), text[T["start"][i]:T["end"][i]].replace("\n", " "),
@@ -877,7 +831,13 @@ def api_export_tsv(book_id: str):
                 for _, sp, idx in span:
                     k = idx[i]
                     row.append("O" if k is None else ("B-" if sp[k][0] == i else "I-") + sp[k][2])
-                row.append(spk)
+                k = pidx[i]  # speech: BIO category + speaker; narration outside passages
+                if k is None:
+                    row += ["N", chars.get(NARRATOR, "Narrator")]
+                else:
+                    t, who = speech.parse_label(psg[k][2])
+                    row += [("B-" if psg[k][0] == i else "I-") + t,
+                            chars.get(who, "unknown" if who == speech.UNKNOWN else who)]
                 yield "\t".join(row) + "\n"
             yield "\n"
     return StreamingResponse(gen(), media_type="text/tab-separated-values",
@@ -892,6 +852,7 @@ def api_export_corpus():
             if meta.get("status") != "ready":
                 continue
             b = store.book(meta["id"])
+            _ensure_speech(b)
             chars = {c["id"]: c["name"] for c in store.get_characters(meta["id"])}
             text, T, S = b.text, b.doc["tokens"], b.doc["sentences"]
             for sid in range(b.doc["n_sentences"]):
@@ -900,6 +861,8 @@ def api_export_corpus():
                     "book": meta["id"], "title": meta["title"], "sent_id": sid, "paragraph": S["para"][sid],
                     "text": text[T["start"][a]:T["end"][z - 1]].replace("\n", " "),
                     "speakers": _speaker_names(b, sid, chars),
+                    "passages": _passages(b, sid, chars),
+                    "speech_reviewed": b.is_reviewed("speech", sid),
                 }, ensure_ascii=False) + "\n"
     return StreamingResponse(gen(), media_type="application/x-ndjson",
                              headers={"Content-Disposition": 'attachment; filename="corpus.jsonl"'})

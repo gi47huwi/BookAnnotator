@@ -103,12 +103,25 @@ const layer = (id) => S.book.layers.find((l) => l.id === id);
 const activeLayer = () => layer(S.activeLayer) || S.book.layers[0];
 const levelOf = (l) => l.level || (l.source === "auto" ? "fixed" : "manual");
 const ready = (l) => (l.status || "ready") === "ready";
-/** layers whose sentences carry a reviewed/done state (speech: annotated = reviewed) */
+/** layers whose sentences carry a reviewed/done state */
 const tracksReview = (l) => levelOf(l) !== "fixed";
 const isSuggestion = (l, s) => levelOf(l) === "suggestion" && !s.rev.includes(l.id);
+/** modes in which the selection is a range of words */
+const tokenMode = (m = mode()) => m === "span" || m === "attr" || m === "speech";
+const SPAN_KINDS = new Set(["token-span", "speech"]);
+
+// speech & thought passages: label "DS:c3" = category + speaker
+const speechTypes = () => S.book?.speech_types || [];
+const typeInfo = (code) => speechTypes().find((t) => t.code === code);
+function parseLabel(label) {
+  const [type, speaker] = String(label).split(":");
+  return { type: type || "DS", speaker: speaker || "?" };
+}
+function speakerName(id) { return id === "?" ? "unknown" : charById(id)?.name || id; }
+function speakerColor(id) { return charById(id)?.color || "#868e96"; }
 
 function allowedLevels(l) {
-  if (l.kind === "sentence-label") return ["suggestion", "manual"];
+  if (l.kind === "speech" || l.kind === "sentence-label") return ["suggestion", "manual"];
   if (l.kind === "segmentation") return ["fixed", "suggestion"];
   if (l.source === "manual") return ["manual"];
   return ["fixed", "suggestion", "manual"];
@@ -118,7 +131,7 @@ function allowedLevels(l) {
 function mode() {
   const l = activeLayer();
   if (!l || !ready(l) || l.locked) return "view";
-  return { "sentence-label": "speech", "token-span": "span", "token-attr": "attr", segmentation: "seg" }[l.kind] || "view";
+  return { speech: "speech", "token-span": "span", "token-attr": "attr", segmentation: "seg" }[l.kind] || "view";
 }
 
 // ------------------------------------------------------------------ router
@@ -152,7 +165,7 @@ async function renderBooks() {
       const rd = b.status === "ready";
       const pct = rd ? Math.round((100 * (b.n_annotated || 0)) / (b.n_sentences || 1)) : Math.round(100 * (b.progress || 0));
       const stats = rd
-        ? `${b.n_sentences.toLocaleString()} sentences · ${b.n_tokens.toLocaleString()} tokens · ${pct}% speakers annotated`
+        ? `${b.n_sentences.toLocaleString()} sentences · ${b.n_tokens.toLocaleString()} tokens · ${pct}% speech reviewed`
         : b.status === "error" ? `Error: ${esc(b.message)}` : `${b.status} ${pct}% ${esc(b.message || "")}`;
       return `<div class="book ${b.status}">
         <div><h3>${esc(b.title)}</h3><div class="stats">${esc(b.author || "")}</div></div>
@@ -254,9 +267,8 @@ function renderTopbar() {
   updateProgress();
 }
 
-/** Done count for the active layer: speakers for speech, reviewed sentences otherwise. */
+/** Done count for the active layer: reviewed (or done) sentences. */
 function layerDone(l) {
-  if (l.id === "speech") return S.book.n_annotated;
   return l.n_reviewed || 0;
 }
 
@@ -268,7 +280,7 @@ function updateProgress() {
   $("#progress").style.visibility = show ? "visible" : "hidden";
   if (show) {
     const done = layerDone(l);
-    const what = l.id === "speech" ? "speakers" : levelOf(l) === "manual" ? "done" : "reviewed";
+    const what = levelOf(l) === "manual" ? "done" : "reviewed";
     $("#prog-txt").textContent = `${l.name}: ${done.toLocaleString()} / ${b.n_sentences.toLocaleString()} ${what}`;
     $("#prog-bar").style.width = (100 * done) / b.n_sentences + "%";
   }
@@ -318,7 +330,7 @@ async function loadPage(page, { keepScroll = false } = {}) {
     S.cur = S.anchor = sid;
     S.tsel = null;
     S.bsel = null;
-    if (mode() === "span" || mode() === "attr") selectFirstTokenOfCursor();
+    if (tokenMode()) selectFirstTokenOfCursor();
   }
   if (S.pendingItem) { applyItemSelection(S.pendingItem); S.pendingItem = null; }
   if (S.tsel && !(S.toks.has(S.tsel.a) && S.toks.has(S.tsel.b))) S.tsel = null;
@@ -337,13 +349,6 @@ async function reloadPage() { await loadPage(S.page, { keepScroll: true }); }
 // ------------------------------------------------------------------ rendering
 function charById(id) { return S.book.characters.find((c) => c.id === id); }
 
-function chipsHtml(ids, ghost) {
-  return ids.map((id) => {
-    const c = charById(id);
-    return `<span class="chip${ghost ? " ghost" : ""}" style="--c:${c ? c.color : "#888"}">${esc(c ? c.name : id)}</span>`;
-  }).join("");
-}
-
 function spanColor(l, label) {
   return l.id === "entities" ? ENT_COLORS[label] || "#868e96" : l.color;
 }
@@ -358,39 +363,35 @@ function renderPlan() {
     attrs: vis.filter((l) => l.kind === "token-attr"),
     highlight: hl,
     text: spans.filter((l) => l.style === "text"),
-    underline: spans.filter((l) => l !== hl && l.style !== "text"),
+    dotted: spans.filter((l) => l.style === "dotted"),
+    underline: spans.filter((l) => l !== hl && l.style !== "text" && l.style !== "dotted"),
     speech: layer("speech"),
     showSpeech: vis.some((l) => l.id === "speech"),
     seg: layer("sentences"),
-    // review markers for the active layer (not for speech: its chips show the state)
-    review: act && ready(act) && act.id !== "speech" && tracksReview(act) ? act : null,
+    // review markers (○ / ✓) for the active layer
+    review: act && ready(act) && tracksReview(act) ? act : null,
     issues: act?.id === "sentences",
   };
 }
 
 function inTsel(i) { return S.tsel && i >= S.tsel.a && i <= S.tsel.b; }
 
+/** Chip at the start of a speech/thought passage: speaker · category. */
+function passageChip(p, sug) {
+  const { type, speaker } = parseLabel(p[1]);
+  const info = typeInfo(type);
+  const why = p[4]?.why ? ` – ${p[4].why}` : "";
+  return `<span class="pchip${sug ? " sug" : ""}${info?.group === "thought" ? " th" : ""}${speaker === "?" ? " unk" : ""}"
+    style="--c:${speakerColor(speaker)}" title="${esc(`${info?.name || type} · ${speakerName(speaker)}${why}`)}">${esc(speakerName(speaker))}<b>${esc(type)}</b></span>`;
+}
+
 function sentenceHtml(s, prevKey, plan) {
-  const sp = plan.speech;
-  const speechManual = levelOf(sp) === "manual";
-  const ann = s.speakers && s.speakers.length;
-  const ids = ann ? s.speakers : speechManual ? [] : s.suggestion.speakers;
-  const key = (ann ? "a:" : "g:") + ids.join(",");
   let chips = "";
-  if (plan.showSpeech) {
-    if (ann) chips = key !== prevKey ? chipsHtml(ids, false) : "";
-    else if (ids.length) chips = key !== prevKey ? chipsHtml(ids, true) : "";
-    else if (!speechManual) chips = `<span class="chip ghost unknown">?</span>`;
-  }
-  if (plan.issues && s.issue) chips = `<span class="issue" title="${esc(s.issue)}">⚠</span>` + chips;
+  if (plan.issues && s.issue) chips = `<span class="issue" title="${esc(s.issue)}">⚠</span>`;
+  const speechSug = plan.showSpeech && isSuggestion(plan.speech, s);
 
   const style = [];
   let cls = "s";
-  if (ann && plan.showSpeech) {
-    cls += " ann";
-    style.push(`--sc:${charById(ids[0])?.color || "#888"}`);
-    if (ids.length > 1) { cls += " multi"; style.push(`--sc2:${charById(ids[1])?.color || "#888"}`); }
-  }
   if (S.sel.has(s.id)) cls += " sel";
   if (S.cur === s.id) cls += " cur";
   if (plan.review && !s.rev.includes(plan.review.id)) cls += " unrev";
@@ -409,18 +410,32 @@ function sentenceHtml(s, prevKey, plan) {
     }
     const shadows = [];
     let ulLabels = "";
+    const labelOf = (l, x, sug) => (x[3] && l.showLabels !== false && (l.labels || []).length !== 1)  // end of span
+      ? `<span class="ul-l${sug ? " sug" : ""}" style="color:${l.color}">${esc(x[1])}</span>` : "";
     plan.underline.forEach((l, n) => {
       const x = t.s[l.id];
       if (!x) return;
       const sug = isSuggestion(l, s);
       shadows.push(`0 ${2 + n * 3}px 0 0 color-mix(in srgb, ${l.color} calc(var(--op-${l.id}) * ${sug ? 40 : 100}%), transparent)`);
-      // the label only adds information when the layer has more than one
-      if (x[3] && (l.labels || []).length !== 1) ulLabels += `<span class="ul-l${sug ? " sug" : ""}" style="color:${l.color}">${esc(x[1])}</span>`;
+      ulLabels += labelOf(l, x, sug);
     });
-    const cont = next && t.ws && plan.underline.some((l) => t.s[l.id] && next.s[l.id] && t.s[l.id][0] === next.s[l.id][0]);
+    const dot = plan.dotted.find((l) => t.s[l.id]);
+    if (dot) ulLabels += labelOf(dot, t.s[dot.id], isSuggestion(dot, s));
+    // speech & thought passage covering this word
+    const p = plan.showSpeech ? t.s.speech : null;
+    const pNext = p && next && next.s.speech && next.s.speech[0] === p[0];
+    const sameSpan = (l) => t.s[l.id] && next.s[l.id] && t.s[l.id][0] === next.s[l.id][0];
+    const cont = next && t.ws && (pNext || plan.underline.some(sameSpan) || (dot && sameSpan(dot)));
     const textLayers = plan.text.filter((l) => t.s[l.id]);
     let tcls = "tk";
     if (textLayers.length) tcls += isSuggestion(textLayers[0], s) ? " tx sug" : " tx";
+    if (dot) tcls += " dt";
+    if (p) {
+      const { type, speaker } = parseLabel(p[1]);
+      tcls += " psg" + (typeInfo(type)?.group === "thought" ? " th" : "") + (speechSug ? " sug" : "")
+        + (p[2] ? " pb" : "") + (p[3] ? " pe" : "") + (speaker === "?" ? " unk" : "");
+      if (p[2]) html += passageChip(p, speechSug);
+    }
     if (inTsel(t.i)) tcls += " tsel";
     if (t.i === s.start) {
       tcls += " first";
@@ -430,6 +445,8 @@ function sentenceHtml(s, prevKey, plan) {
     const tstyle = [];
     if (shadows.length) tstyle.push(`box-shadow:${shadows.join(",")}`);
     if (textLayers.length) tstyle.push(`--tc:${textLayers[0].color};--top:var(--op-${textLayers[0].id})`);
+    if (dot) tstyle.push(`--dc:color-mix(in srgb, ${dot.color} calc(var(--op-${dot.id}) * 100%), transparent)`);
+    if (p) tstyle.push(`--pc:${speakerColor(parseLabel(p[1]).speaker)}`);
     let il = "";
     for (const l of plan.attrs) {
       const v = t.a[l.id] || "";
@@ -438,7 +455,7 @@ function sentenceHtml(s, prevKey, plan) {
     }
     html += `<span class="${tcls}" data-i="${t.i}" style="${tstyle.join(";")}"><span class="w">${esc(t.t)}${cont ? " " : ""}</span>${il}</span>${ulLabels}`;
     if (hlOpen && (!h || h[3])) {
-      if (h) html += `<span class="el" style="color:${spanColor(hl, h[1])}">${esc(h[1])}</span>`;
+      if (h && hl.showLabels !== false) html += `<span class="el" style="color:${spanColor(hl, h[1])}">${esc(h[1])}</span>`;
       html += `</span>`;
       hlOpen = false;
     }
@@ -450,7 +467,7 @@ function sentenceHtml(s, prevKey, plan) {
     const word = levelOf(plan.review) === "manual" ? "done" : "reviewed";
     html += `<span class="rv${done ? " ok" : ""}" data-rv="${s.id}" title="${done ? `${word} – click to undo` : `not ${word} – click or Enter to confirm`}">${done ? "✓" : "○"}</span>`;
   }
-  return { html: `<span class="${cls}" data-sid="${s.id}" style="${style.join(";")}"><span class="chips">${chips}</span>${html}</span> `, key };
+  return { html: `<span class="${cls}" data-sid="${s.id}" style="${style.join(";")}"><span class="chips">${chips}</span>${html}</span> `, key: null };
 }
 
 function renderReader() {
@@ -510,7 +527,7 @@ function scrollToCursor() {
 const EYE = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z"/><circle cx="12" cy="12" r="3"/></svg>`;
 const LOCK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>`;
 const UNLOCK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 7.5-2"/></svg>`;
-const KIND_LABEL = { "sentence-label": "sentences", "token-span": "spans", "token-attr": "token tags", segmentation: "segmentation" };
+const KIND_LABEL = { speech: "passages", "token-span": "spans", "token-attr": "token tags", segmentation: "segmentation" };
 
 function levelSub(l) {
   const lv = levelOf(l);
@@ -554,8 +571,12 @@ function renderLayerProps() {
       `<button class="lvl${x === lv ? " on" : ""}" data-level="${x}" ${levels.includes(x) ? "" : "disabled"} title="${esc(LEVEL_INFO[x][1])}">${LEVEL_INFO[x][0]}</button>`).join("")}</div>
       <p class="hint">${esc(LEVEL_INFO[lv][1])}${a.source === "auto" ? ` Source: ${esc(a.annotator || "spaCy")}${a.edited ? ", manually edited" : ""}.` : ""}</p>`;
   }
+  if (a.kind === "token-span" && ready(a)) {
+    html += `<label class="check-row"><input type="checkbox" id="show-labels" ${a.showLabels !== false ? "checked" : ""}> Show labels in the text</label>`;
+  }
   if (!CORE.has(a.id)) html += `<button class="btn ghost danger small-btn" id="del-layer">Delete layer</button>`;
   el.innerHTML = html;
+  if ($("#show-labels")) $("#show-labels").onchange = (e) => { a.showLabels = e.target.checked; saveLayers(); renderReader(); };
 
   $("#op").oninput = (e) => {
     a.opacity = Number(e.target.value);
@@ -624,7 +645,7 @@ function saveLayers() {
   clearTimeout(saveLayersT);
   saveLayersT = setTimeout(() => api(`/api/books/${bid()}/layers`, {
     method: "PUT",
-    json: { layers: S.book.layers.map(({ id, visible, opacity, locked, color, name, labels, style }) => ({ id, visible, opacity, locked, color, name, labels, style })) },
+    json: { layers: S.book.layers.map(({ id, visible, opacity, locked, color, name, labels, style, showLabels }) => ({ id, visible, opacity, locked, color, name, labels, style, showLabels })) },
   }), 300);
 }
 
@@ -653,8 +674,8 @@ function switchLayer(lid) {
  *  words for span/tag layers, a boundary for segmentation, sentences otherwise. */
 function syncSelectionToMode() {
   const m = mode();
-  const tokenLayer = ["token-span", "token-attr"].includes(activeLayer()?.kind);
-  if (m === "span" || m === "attr") { if (!S.tsel) selectFirstTokenOfCursor(); }
+  const tokenLayer = ["token-span", "token-attr", "speech"].includes(activeLayer()?.kind);
+  if (tokenMode(m)) { if (!S.tsel) selectFirstTokenOfCursor(); }
   else if (!tokenLayer) { S.tsel = null; S.tanchor = null; } // read-only token layers keep a browsed item
   if (activeLayer()?.kind !== "segmentation") S.bsel = null;
 }
@@ -775,7 +796,7 @@ function renderTools() {
   const keepFilter = document.activeElement?.id === "tool-filter";
   let body = "";
   if (!ready(l)) body = `<p class="hint">This layer is still being computed or failed.</p>`;
-  else if (l.kind === "sentence-label") body = speechTools(l);
+  else if (l.kind === "speech") body = speechTools(l);
   else if (l.kind === "segmentation") body = segTools(l);
   else if (l.kind === "token-attr") body = attrTools(l);
   else if (l.kind === "token-span") body = spanTools(l);
@@ -789,7 +810,7 @@ function toolHead(l) {
   const done = layerDone(l);
   const prog = tracksReview(l) && ready(l)
     ? `<div class="th-prog"><div class="bar"><i style="width:${(100 * done) / S.book.n_sentences}%"></i></div>
-       <span>${done.toLocaleString()} / ${S.book.n_sentences.toLocaleString()} ${l.id === "speech" ? "annotated" : lv === "manual" ? "done" : "reviewed"}</span></div>` : "";
+       <span>${done.toLocaleString()} / ${S.book.n_sentences.toLocaleString()} sentences ${lv === "manual" ? "done" : "reviewed"}</span></div>` : "";
   const banner = l.locked && ready(l)
     ? `<div class="banner">${lv === "fixed" ? "Fixed automatic layer – read only." : "Layer is locked."}
         <button class="btn small-btn inline" data-act="unlock">Enable editing</button></div>`
@@ -804,7 +825,7 @@ function toolHead(l) {
 }
 
 function reviewSection(l) {
-  if (!tracksReview(l) || l.id === "speech" || l.locked) return "";
+  if (!tracksReview(l) || l.locked) return "";
   const manual = levelOf(l) === "manual";
   return `<section class="tool-sec"><h2>${manual ? "Progress" : "Review"}</h2>
     <div class="actions">
@@ -828,41 +849,94 @@ function reviewKeys(l) {
 const K_TAB = [["<kbd>Tab</kbd> / <kbd>⇧Tab</kbd>", "next / previous annotation (filter limits labels)"]];
 const K_NAV = [["<kbd>↑</kbd><kbd>↓</kbd> <kbd>j</kbd><kbd>k</kbd>", "sentence"], ["<kbd>[</kbd> <kbd>]</kbd>", "page"], ["<kbd>⌘Z</kbd>", "undo"]];
 
-// ---------- speech
+// ---------- speech & thought passages
+/** The passage(s) covered by the word selection: [{k, label, a, b, why}] */
+function selectedPassages() {
+  const out = new Map();
+  for (const t of selectedTokens()) {
+    const p = t.s.speech;
+    if (p && !out.has(p[0])) out.set(p[0], { k: p[0], label: p[1] });
+  }
+  return [...out.values()];
+}
+
+/** Token range of a passage on this page (passages may span sentences). */
+function passageRange(k) {
+  let a = null, b = null, why = "";
+  for (const { tok } of S.toks.values()) {
+    const p = tok.s.speech;
+    if (p && p[0] === k) {
+      if (a === null || tok.i < a) a = tok.i;
+      if (b === null || tok.i > b) b = tok.i;
+      if (p[4]?.why) why = p[4].why;
+    }
+  }
+  return a === null ? null : { a, b, why };
+}
+
 function speechTools(l) {
-  const suggestions = levelOf(l) === "suggestion";
+  const toks = selectedTokens();
+  const psg = selectedPassages();
+  const one = psg.length === 1 ? parseLabel(psg[0].label) : null;
+  const range = psg.length === 1 ? passageRange(psg[0].k) : null;
+  const exact = range && S.tsel && range.a === S.tsel.a && range.b === S.tsel.b;
+  let sel;
+  if (!toks.length) sel = `<p class="hint">Click a passage or a word; shift-click or drag to select a stretch of text.</p>`;
+  else if (one && exact) {
+    sel = `<div class="selinfo"><div class="sel-word">${esc(tselText())}</div>
+      <div class="psg-info"><span class="pchip" style="--c:${speakerColor(one.speaker)}">${esc(speakerName(one.speaker))}<b>${esc(one.type)}</b></span>
+        ${esc(typeInfo(one.type)?.name || "")}</div>
+      ${range.why ? `<div class="muted small">${esc(range.why)}</div>` : ""}</div>`;
+  } else {
+    sel = `<div class="selinfo"><div class="sel-word">${esc(tselText())}</div>
+      <div class="muted small">${psg.length ? "part of a passage – a key creates a new passage for exactly this text" : "narration – press a category or speaker key to make it a passage"}</div></div>`;
+  }
+  const curType = one && exact ? one.type : null;
+  const typeBtn = (t) => `<button class="stype${t.code === curType ? " on" : ""}" data-stype="${t.code}" title="${esc(t.name)}">
+      <kbd>${t.key === t.key.toUpperCase() ? "⇧" + t.key : t.key}</kbd><b>${t.code}</b><span>${esc(t.name)}</span></button>`;
+  const groups = ["speech", "thought"].map((g) => `<div class="stype-group"><h3>${g}</h3>
+      ${speechTypes().filter((t) => t.group === g).map(typeBtn).join("")}</div>`).join("");
+  const quoteSrc = layer("clic_quotes") && ready(layer("clic_quotes")) ? "CLiC quotations" : "quotation marks";
+  const prev = S.lastPassage;
   return `
+  <section class="tool-sec"><h2>Selection</h2>${sel}${browseHtml(l)}
+    ${l.locked ? "" : `<div class="btnpair">
+      <button class="btn ghost small-btn" data-act="clear" ${psg.length ? "" : "disabled"}>Remove <kbd>⌫</kbd></button>
+      <button class="btn ghost small-btn" data-act="repeat" ${toks.length ? "" : "disabled"} title="Category and speaker of the previous passage">Same as previous <kbd>p</kbd></button></div>`}
+  </section>
+  <section class="tool-sec"><h2>Category (Semino &amp; Short)</h2>${groups}</section>
   <section class="tool-sec">
-    <h2 title="Select sentences, then press the speaker's key or click the name">Speakers</h2>
+    <h2 title="Click or press the number to set the speaker of the selection">Speaker</h2>
     <ul class="characters">${S.book.characters.map((c, i) => `
-      <li class="char" data-cid="${c.id}" style="--c:${c.color}" title="Click: toggle on selected sentences · double-click: edit">
+      <li class="char" data-cid="${c.id}" style="--c:${c.color}" title="Click: speaker of the selection · double-click: edit name and aliases">
         <span class="key">${i <= 9 ? i : ""}</span>
         <span class="sw"><input type="color" value="${c.color}" data-color="${c.id}"></span>
         <span class="nm">${esc(c.name)}${c.aliases?.length ? `<small>${esc(c.aliases.join(", "))}</small>` : ""}</span>
         ${c.id !== NARRATOR ? `<button class="x" data-delchar="${c.id}" title="Delete">×</button>` : ""}
-      </li>`).join("")}</ul>
+      </li>`).join("")}
+      <li class="char" data-cid="?" style="--c:#868e96" title="Speaker unknown"><span class="key"></span><span class="sw"></span><span class="nm muted">unknown</span></li></ul>
     <form id="add-char" class="add-char"><input id="new-char" placeholder="Add character…" autocomplete="off"></form>
     <button class="btn ghost small-btn" data-act="find-cands">Suggest characters from text</button>
     ${S.candidates ? `<ul class="candidates">${S.candidates.length
       ? S.candidates.map((c) => `<li data-cand="${esc(c.name)}" title="Add as character"><b>${esc(c.name)}</b><span>${c.count}×</span></li>`).join("")
       : `<li class="muted">No PERSON entities found</li>`}</ul>` : ""}
+    <p class="hint">Aliases (double-click a character) such as <i>I</i> or <i>the man</i> help the suggestions find speakers.</p>
   </section>
-  <section class="tool-sec"><h2>Annotate</h2>${browseHtml(l)}<div class="actions">
-    ${suggestions ? `<button class="btn small-btn" data-act="accept-narr" title="Mark every unannotated sentence without quotation as narrator">Accept narrator suggestions</button>
-    <button class="btn small-btn" data-act="accept-all">Accept all suggestions</button>` : ""}
-    <button class="btn small-btn" data-act="repeat" title="Give the selected sentences the speakers of the previous annotated sentence">Same as previous <kbd>p</kbd></button>
-    <div class="btnpair"><button class="btn small-btn" data-act="prev-unann" title="Previous unannotated sentence">‹ Previous <kbd>U</kbd></button>
-    <button class="btn small-btn" data-act="next-unann" title="Next unannotated sentence">Next › <kbd>u</kbd></button></div>
-  </div></section>
-  ${helpSection([...K_NAV.slice(0, 1), ["<kbd>0</kbd>–<kbd>9</kbd>", "toggle speaker"],
-    ...(suggestions ? [["<kbd>Enter</kbd>", "accept suggestion, next"]] : [["<kbd>Enter</kbd>", "next sentence"]]),
-    ["<kbd>p</kbd>", "same speaker as previous"], ["<kbd>⌫</kbd>", "clear speakers"],
-    ["<kbd>u</kbd> / <kbd>U</kbd>", "next / previous unannotated"], ["<kbd>Tab</kbd> / <kbd>⇧Tab</kbd>", "next / previous direct speech"], ...K_NAV.slice(1)])}`;
+  ${l.locked ? "" : `<section class="tool-sec"><h2>Suggestions</h2>
+    <p class="hint">Pre-fills a direct-speech passage for every quotation (from ${quoteSrc}), with the speaker taken from
+      attributions like <i>said Joe</i>. Only sentences you have not confirmed change.</p>
+    <div class="btnpair"><button class="btn small-btn" data-act="prefill-page">This page</button>
+      <button class="btn small-btn" data-act="prefill-book">Whole book</button></div></section>`}
+  ${reviewSection(l)}
+  ${helpSection([["click", "select passage / word (shift-click, drag: stretch)"], ["<kbd>←</kbd><kbd>→</kbd>", "word (<kbd>shift</kbd> extends)"],
+    ["<kbd>d e i f r v</kbd>", "DS FDS IS FIS NRSA NV"], ["<kbd>⇧</kbd> + same", "DT FDT IT FIT NRTA NI"],
+    ["<kbd>0</kbd>–<kbd>9</kbd>", "speaker"], ["<kbd>p</kbd>", "same as previous passage"], ["<kbd>⌫</kbd>", "remove passage"],
+    ...reviewKeys(l), ["<kbd>Tab</kbd> / <kbd>⇧Tab</kbd>", "next / previous passage"], ...K_NAV])}`;
 }
 
 function highlightCharacters() {
-  const s = S.sents.get(S.cur);
-  const on = new Set(s?.speakers || []);
+  const psg = selectedPassages();
+  const on = new Set(psg.map((p) => parseLabel(p.label).speaker));
   for (const li of document.querySelectorAll(".char")) li.classList.toggle("on", on.has(li.dataset.cid));
 }
 
@@ -1039,16 +1113,16 @@ tools.addEventListener("click", async (e) => {
     if (a === "next-unrev") return nextUnreviewed(1);
     if (a === "prev-unrev") return nextUnreviewed(-1);
     if (a === "repeat") return repeatPrevious();
-    if (a === "accept-narr") return acceptPage(true);
-    if (a === "accept-all") return acceptPage(false);
-    if (a === "next-unann") return nextUnannotated(1);
-    if (a === "prev-unann") return nextUnannotated(-1);
-    if (a === "clear") return clearTokens();
+    if (a === "prefill-page") return prefillSpeech(S.page);
+    if (a === "prefill-book") return prefillSpeech(null);
+    if (a === "clear") return activeLayer().kind === "speech" ? speechClear() : clearTokens();
     if (a === "segtool") { S.segTool = act.dataset.tool; S.bsel = null; renderReader(); renderTools(); return; }
     if (a === "bmove") return nudgeBoundary(Number(act.dataset.d));
     if (a === "issues") { S.issues = await api(`/api/books/${bid()}/layers/sentences/issues`); renderTools(); return; }
     if (a === "find-cands") { S.candidates = await api(`/api/books/${bid()}/character-candidates`); renderTools(); return; }
   }
+  const st = e.target.closest("[data-stype]");
+  if (st) return speechApply({ type: st.dataset.stype });
   const lab = e.target.closest("[data-label]");
   if (lab) return applyLabel(lab.dataset.label);
   const ps = e.target.closest("[data-span]");
@@ -1077,7 +1151,7 @@ tools.addEventListener("click", async (e) => {
     return;
   }
   const li = e.target.closest(".char");
-  if (li && e.detail === 1) toggleSpeaker(li.dataset.cid);
+  if (li && e.detail === 1) setSpeaker(li.dataset.cid);
 });
 
 tools.addEventListener("dblclick", async (e) => {
@@ -1142,55 +1216,36 @@ function speechEditable() {
   return true;
 }
 
-async function saveSpeech(updates) {
-  applyResult(await api(`/api/books/${bid()}/speech`, { method: "PUT", json: { updates } }));
+/** Set category and/or speaker for the selected words or passage(s). */
+async function speechApply({ type = null, speaker = null }) {
+  if (!speechEditable()) return;
+  if (!S.tsel) return toast("Select a passage or some words first");
+  const r = await api(`/api/books/${bid()}/speech/passages`, {
+    method: "POST", json: { op: "apply", start: S.tsel.a, end: S.tsel.b + 1, type, speaker },
+  });
+  applyResult(r);
+  const after = parseLabel(selectedPassages()[0]?.label || "DS:?");
+  S.lastPassage = { type: type || after.type, speaker: speaker || after.speaker };
   await reloadPage();
 }
 
-function toggleSpeaker(cid) {
-  if (!S.sel.size || !speechEditable()) return;
-  const sids = [...S.sel];
-  const all = sids.every((sid) => (S.sents.get(sid).speakers || []).includes(cid));
-  const updates = {};
-  for (const sid of sids) {
-    const cur = S.sents.get(sid).speakers || [];
-    updates[sid] = all ? cur.filter((x) => x !== cid) : cur.includes(cid) ? cur : [...cur, cid];
-  }
-  saveSpeech(updates);
+async function speechClear() {
+  if (!speechEditable() || !S.tsel) return;
+  applyResult(await api(`/api/books/${bid()}/speech/passages`, {
+    method: "POST", json: { op: "clear", start: S.tsel.a, end: S.tsel.b + 1 },
+  }));
+  await reloadPage();
 }
 
-async function acceptSelection() {
-  if (!speechEditable()) return;
-  const updates = {};
-  if (levelOf(layer("speech")) === "suggestion") {
-    for (const sid of S.sel) {
-      const s = S.sents.get(sid);
-      if (!s.speakers && s.suggestion.speakers.length) updates[sid] = s.suggestion.speakers;
-    }
-  }
-  if (Object.keys(updates).length) await saveSpeech(updates);
-  moveSentence(1, false);
-}
+function setSpeaker(cid) { return speechApply({ speaker: cid }); }
 
-function clearSpeakers() {
+async function prefillSpeech(page) {
   if (!speechEditable()) return;
-  const updates = {};
-  for (const sid of S.sel) updates[sid] = [];
-  saveSpeech(updates);
-}
-
-async function acceptPage(onlyNarrator) {
-  if (!speechEditable()) return;
-  const r = await api(`/api/books/${bid()}/speech/accept`, { method: "POST", json: { page: S.page, only_narrator: onlyNarrator } });
+  if (page === null && !confirm("Suggest passages for the whole book? Only sentences you have not confirmed are changed (undo with ⌘Z).")) return;
+  const r = await api(`/api/books/${bid()}/speech/prefill`, { method: "POST", json: { page } });
   applyResult(r);
   await reloadPage();
-  toast(`Accepted ${r.accepted} suggestion${r.accepted === 1 ? "" : "s"}`);
-}
-
-async function nextUnannotated(dir = 1) {
-  const r = await api(`/api/books/${bid()}/next-unannotated?after=${S.cur ?? -1}&direction=${dir}`);
-  if (r.sentence === null) return toast("Everything is annotated 🎉");
-  jumpTo(r.sentence, r.page);
+  toast(`${r.proposed} passage${r.proposed === 1 ? "" : "s"} suggested from ${r.source === "clic_quotes" ? "CLiC quotations" : "quotation marks"}`, 3000);
 }
 
 /** p: apply the previous annotation again – the speakers of the nearest annotated
@@ -1198,18 +1253,15 @@ async function nextUnannotated(dir = 1) {
 async function repeatPrevious() {
   const m = mode();
   if (m === "speech") {
-    if (!speechEditable()) return;
-    const first = Math.min(...[...S.sel].map((sid) => S.order.indexOf(sid)));
+    if (!S.tsel) return toast("Select a passage or some words first");
+    // the nearest passage before the selection on this page
     let prev = null;
-    for (let i = first - 1; i >= 0; i--) {
-      const s = S.sents.get(S.order[i]);
-      if (s.speakers && s.speakers.length) { prev = s; break; }
-    }
-    if (!prev) return toast("No annotated sentence before this one on the page");
-    const updates = {};
-    for (const sid of S.sel) updates[sid] = [...prev.speakers];
-    await saveSpeech(updates);
-    toast(`Speaker: ${prev.speakers.map((id) => charById(id)?.name || id).join(" + ")}`);
+    const before = [...S.toks.values()].map(({ tok }) => tok).filter((t) => t.i < S.tsel.a && t.s.speech).sort((x, y) => y.i - x.i);
+    const cur = new Set(selectedPassages().map((p) => p.k));
+    for (const t of before) if (!cur.has(t.s.speech[0])) { prev = parseLabel(t.s.speech[1]); break; }
+    if (!prev) return toast("No passage before this one on the page");
+    await speechApply({ type: prev.type, speaker: prev.speaker });
+    toast(`${speakerName(prev.speaker)} · ${prev.type}`);
     return;
   }
   if (m === "span" || m === "attr") {
@@ -1221,11 +1273,11 @@ async function repeatPrevious() {
 }
 
 // ------------------------------------------------------------------ item navigation (Tab)
-const ITEM_NOUN = { entities: ["entity", "entities"], quotes: ["quotation", "quotations"] };
+const ITEM_NOUN = { entities: ["entity", "entities"], quotes: ["quotation", "quotations"], speech: ["passage", "passages"] };
 function itemNoun(l, plural = false) {
   const n = ITEM_NOUN[l.id] || ({
     "token-span": ["span", "spans"], "token-attr": ["tagged word", "tagged words"],
-    "sentence-label": ["direct speech", "direct speech"], segmentation: ["boundary", "boundaries"],
+    segmentation: ["boundary", "boundaries"],
   })[l.kind] || ["item", "items"];
   return plural ? n[1] : n[0];
 }
@@ -1235,7 +1287,7 @@ function applyItemSelection(r) {
   S.cur = r.sentence;
   S.sel = new Set([r.sentence]);
   S.anchor = r.sentence;
-  if (l.kind === "token-span" || l.kind === "token-attr") {
+  if (SPAN_KINDS.has(l.kind) || l.kind === "token-attr") {
     S.tsel = { a: r.start, b: r.end - 1 };
     S.tanchor = r.start;
   } else if (l.kind === "segmentation") {
@@ -1285,14 +1337,14 @@ async function review(sids, reviewed = true) {
 
 async function confirmSentences() {
   const l = activeLayer();
-  if (!tracksReview(l) || l.id === "speech") return;
+  if (!tracksReview(l)) return;
   await review([...S.sel]);
   const last = Math.max(...[...S.sel].map((s) => S.order.indexOf(s)));
   const nxt = S.order[last + 1];
   if (nxt === undefined) { await reloadPage(); return gotoPage(S.page + 1); }
   S.sel = new Set([nxt]);
   S.cur = S.anchor = nxt;
-  if (mode() === "span" || mode() === "attr") selectFirstTokenOfCursor();
+  if (tokenMode()) selectFirstTokenOfCursor();
   await reloadPage();
   scrollToCursor();
 }
@@ -1308,7 +1360,6 @@ async function confirmPage() {
 
 async function nextUnreviewed(dir = 1) {
   const l = activeLayer();
-  if (l.id === "speech") return nextUnannotated(dir);
   const r = await api(`/api/books/${bid()}/layers/${l.id}/next-unreviewed?after=${S.cur ?? -1}&direction=${dir}`);
   if (r.sentence === null) return toast("All sentences are reviewed 🎉");
   jumpTo(r.sentence, r.page);
@@ -1420,7 +1471,7 @@ function selectSentence(sid, extend = false) {
     S.anchor = sid;
   }
   S.cur = sid;
-  if (mode() === "span" || mode() === "attr") selectFirstTokenOfCursor();
+  if (tokenMode()) selectFirstTokenOfCursor();
   refreshSelectionClasses();
   scrollToCursor();
 }
@@ -1431,6 +1482,11 @@ function selectFirstTokenOfCursor() {
   const s = S.sents.get(S.cur);
   if (!s) return;
   const l = activeLayer();
+  if (l.kind === "speech") {  // the first passage touching the sentence, as a whole
+    const first = s.tokens.find((t) => t.s.speech);
+    const r = first && passageRange(first.s.speech[0]);
+    if (r) { S.tsel = { a: r.a, b: r.b }; S.tanchor = r.a; return; }
+  }
   if (l.kind === "token-span") {
     const first = s.tokens.find((t) => t.s[l.id]);
     if (first) {
@@ -1491,15 +1547,49 @@ function tokenFromEvent(e) {
   return sib || null;
 }
 
+// drag across words to select a stretch (span, tag and speech layers)
+let dragFrom = null, dragged = false;
+$("#reader").addEventListener("mousedown", (e) => {
+  dragged = false;
+  dragFrom = tokenMode() && e.button === 0 && !e.shiftKey ? tokenFromEvent(e) : null;
+});
+$("#reader").addEventListener("mouseup", (e) => {
+  if (!dragFrom) return;
+  const to = tokenFromEvent(e);
+  const a = Number(dragFrom.dataset.i), b = to ? Number(to.dataset.i) : a;
+  dragFrom = null;
+  if (!to || a === b) return;
+  dragged = true;
+  S.tanchor = a;
+  S.tsel = { a: Math.min(a, b), b: Math.max(a, b) };
+  S.cur = S.toks.get(b).sid;
+  S.sel = new Set([S.cur]);
+  window.getSelection()?.removeAllRanges();
+  refreshSelectionClasses();
+});
+
 $("#reader").addEventListener("click", (e) => {
   const rv = e.target.closest("[data-rv]");
   if (rv) {
     const sid = Number(rv.dataset.rv);
     return review([sid], !rv.classList.contains("ok")).then(reloadPage);
   }
+  if (dragged) { dragged = false; return; } // a drag already selected the words
   const m = mode();
-  const tk = m === "view" || m === "speech" ? null : tokenFromEvent(e);
+  const tk = m === "view" ? null : tokenFromEvent(e);
   if (m === "seg" && tk) return segmentClick(Number(tk.dataset.i));
+  if (m === "speech" && tk) {
+    const i = Number(tk.dataset.i);
+    const p = S.toks.get(i)?.tok.s.speech;
+    if (p && !e.shiftKey) {  // click on a passage selects all of it
+      const r = passageRange(p[0]);
+      S.tsel = { a: r.a, b: r.b }; S.tanchor = r.a;
+      S.cur = S.toks.get(i).sid; S.sel = new Set([S.cur]);
+      refreshSelectionClasses();
+      return;
+    }
+    return selectToken(i, e.shiftKey);
+  }
   if ((m === "span" || m === "attr") && tk) return selectToken(Number(tk.dataset.i), e.shiftKey);
   const el = e.target.closest(".s");
   if (!el) return;
@@ -1535,11 +1625,16 @@ document.addEventListener("keydown", (e) => {
   if (k === "ArrowUp" || k === "k" || k === "K") { e.preventDefault(); return moveSentence(-1, e.shiftKey); }
 
   if (m === "speech") {
-    if (k === "Enter") { e.preventDefault(); return acceptSelection(); }
-    if (k === "Backspace" || k === "Delete") { e.preventDefault(); return clearSpeakers(); }
-    if (k === "u" || k === "U") return nextUnannotated(e.shiftKey || k === "U" ? -1 : 1);
+    if (k === "ArrowRight" || k === "l") { e.preventDefault(); return moveToken(1, e.shiftKey); }
+    if (k === "ArrowLeft" || k === "h") { e.preventDefault(); return moveToken(-1, e.shiftKey); }
+    if (k === "Backspace" || k === "Delete") { e.preventDefault(); return speechClear(); }
     if (k === "p") return repeatPrevious();
-    if (/^[0-9]$/.test(k)) { const c = S.book.characters[Number(k)]; if (c) toggleSpeaker(c.id); return; }
+    if (/^[0-9]$/.test(k)) { const c = S.book.characters[Number(k)]; if (c) setSpeaker(c.id); return; }
+    // category keys: d e i f r v (speech), with Shift the thought equivalents
+    const code = e.code?.startsWith("Key") ? e.code.slice(3).toLowerCase() : k.toLowerCase();
+    const st = speechTypes().find((t) => t.key === (e.shiftKey ? code.toUpperCase() : code));
+    if (st) { e.preventDefault(); return speechApply({ type: st.code }); }
+    if (k === "Escape" && S.tsel) { S.tsel = { a: S.tsel.b, b: S.tsel.b }; S.tanchor = S.tsel.b; refreshSelectionClasses(); return; }
   }
   if (m === "span" || m === "attr") {
     if (k === "ArrowRight" || k === "l") { e.preventDefault(); return moveToken(1, e.shiftKey); }
@@ -1554,7 +1649,7 @@ document.addEventListener("keydown", (e) => {
     if (k === "ArrowLeft" || k === "ArrowRight") { e.preventDefault(); return nudgeBoundary(k === "ArrowLeft" ? -1 : 1); }
   }
   if (l.id === "sentences" && k === "i") return nextIssue(); // also while read-only
-  if (m !== "view" && m !== "speech") {
+  if (m !== "view") {
     if ((k === "Enter" || k === "u" || k === "U") && !tracksReview(l)) {
       if (k === "Enter") e.preventDefault();
       return toast(`${l.name} is at level Fixed: no per-sentence review. Switch it to Suggestion or Manual to use Enter / u.`, 3500);
@@ -1576,17 +1671,29 @@ function renderInspector() {
   const s = S.sents.get(S.cur);
   $("#insp-id").textContent = s ? `#${s.id}${S.sel.size > 1 ? ` · ${S.sel.size} selected` : ""}` : "";
   if (!s) { $("#inspector").innerHTML = ""; return; }
-  const names = (ids) => ids.map((id) => esc(charById(id)?.name || id)).join(" + ");
-  const sug = s.suggestion;
   const L = S.book.layers.filter(ready);
   const attrs = L.filter((l) => l.kind === "token-attr");
   const spans = L.filter((l) => l.kind === "token-span");
-  const revLayers = L.filter((l) => tracksReview(l) && l.id !== "speech");
+  const revLayers = L.filter((l) => tracksReview(l));
+  // speech & thought passages touching this sentence, plus narration
+  const seen = new Map();
+  let narration = false;
+  for (const t of s.tokens) {
+    const p = t.s.speech;
+    if (p && !seen.has(p[0])) seen.set(p[0], { label: p[1], text: [] });
+    if (p) seen.get(p[0]).text.push(t.t);
+    else if (/\w/.test(t.t)) narration = true;
+  }
+  const psgHtml = [...seen.entries()].map(([k, v]) => {
+    const { type, speaker } = parseLabel(v.label);
+    const why = passageRange(k)?.why;
+    return `<div class="psg-row"><span class="pchip" style="--c:${speakerColor(speaker)}">${esc(speakerName(speaker))}<b>${esc(type)}</b></span>
+      <span class="muted">${esc(v.text.join(" ").slice(0, 60))}${why ? ` · ${esc(why)}` : ""}</span></div>`;
+  }).join("");
   $("#inspector").innerHTML = `
     <div class="sugg">
-      <div><b>Speaker:</b> ${s.speakers ? names(s.speakers) : `<span class="muted">not annotated</span>`}</div>
-      ${levelOf(layer("speech")) === "suggestion" ? `<div><b>Suggestion:</b> ${sug.speakers.length ? names(sug.speakers) : "—"}
-        <div class="muted">${esc(sug.reason)}</div></div>` : ""}
+      <div><b>Speech &amp; thought:</b> ${seen.size ? "" : "narration only"}</div>
+      ${psgHtml}${seen.size && narration ? `<div class="muted small">+ narration</div>` : ""}
       ${revLayers.length ? `<div class="revs">${revLayers.map((l) => `<span class="${s.rev.includes(l.id) ? "ok" : ""}">${s.rev.includes(l.id) ? "✓" : "○"} ${esc(l.name)}</span>`).join("")}</div>` : ""}
       ${s.issue ? `<div class="warn">⚠ ${esc(s.issue)}</div>` : ""}
     </div>
@@ -1599,5 +1706,5 @@ function renderInspector() {
 }
 $("#inspector").addEventListener("click", (e) => {
   const tr = e.target.closest("tr[data-i]");
-  if (tr && (mode() === "span" || mode() === "attr")) selectToken(Number(tr.dataset.i), e.shiftKey);
+  if (tr && tokenMode()) selectToken(Number(tr.dataset.i), e.shiftKey);
 });

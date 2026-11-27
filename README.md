@@ -76,7 +76,7 @@ panel on the left and the keyboard switch to that layer's tools.
 
 | layer | source | tools |
 |---|---|---|
-| Speech / speaker | manual, with suggestions | speakers on keys `0–9`, character list with aliases, suggestions from entities |
+| Speech & thought | manual, with suggestions | passages with a Semino & Short category and a speaker; character list with aliases; pre-filled from quotations |
 | Sentence boundaries | spaCy | split / merge, move boundaries, list of suspicious sentences |
 | Part of speech | spaCy | UPOS tagset with descriptions, alternatives, free values |
 | Named entities | spaCy | label palette, add / remove / relabel spans |
@@ -99,28 +99,47 @@ Each layer has a level that says how far its content can be trusted:
 Suggestion and manual layers track progress per sentence (○ / ✓), and the
 export records which layers were reviewed in each sentence.
 
-### Speaker suggestions
+### Speech and thought presentation
 
-No quotation → *Narrator*. Quotation with an attribution ("… said Joe")
-matching a character's name or alias → that character (+ Narrator for the
-narrative part). Fully quoted sentence → the previous speaker in the
-paragraph. Add aliases such as `I` or `the man` to improve matching.
+Speech is annotated as **passages**: stretches of text, within or across
+sentences, each with a speaker and a category from Semino & Short (2004),
+*Corpus Stylistics*:
+
+| speech | | thought | |
+|---|---|---|---|
+| `DS` direct speech | `d` | `DT` direct thought | `⇧D` |
+| `FDS` free direct speech | `e` | `FDT` free direct thought | `⇧E` |
+| `IS` indirect speech | `i` | `IT` indirect thought | `⇧I` |
+| `FIS` free indirect speech | `f` | `FIT` free indirect thought | `⇧F` |
+| `NRSA` narrator's representation of speech act | `r` | `NRTA` … of thought act | `⇧R` |
+| `NV` narrator's representation of voice | `v` | `NI` internal narration | `⇧V` |
+
+Everything outside a passage is narration. Click a passage to select it, or
+select words (click, shift-click, drag), then press a category key and/or a
+speaker number. **Suggestions**: every quotation becomes a `DS` passage
+(using the CLiC tagger's quotations when that layer exists); the speaker comes
+from attributions such as "… said Joe" (spaCy, CLiC suspensions) matched
+against character names and aliases, or continues the previous speaker. Add
+aliases such as `I` or `the man` and pre-fill again; only unconfirmed
+sentences change.
 
 ### Keyboard
 
 | | |
 |---|---|
 | everywhere | `↑↓`/`jk` sentence · `[` `]` page · `Tab`/`⇧Tab` next/previous annotation of the active layer (the label filter limits it) · `⌘Z` undo |
-| speech | `0–9` toggle speaker · `Enter` accept suggestion · `p` same as previous · `⌫` clear · `u`/`U` next/previous unannotated |
+| speech & thought | click passage / drag words · `d e i f r v` category (`⇧` thought) · `0–9` speaker · `p` same as previous passage · `⌫` remove · `Enter` confirm sentence · `u`/`U` next/previous unreviewed |
 | span / tag layers | `←→` word (shift extends) · `1–9` label · `/` type a label · `p` repeat last label · `⌫` remove · `Enter` confirm sentence · `u`/`U` next/previous unreviewed |
 | sentence boundaries | `s`/`m` split or move tool · `←→` move boundary · `i` next suspicious sentence |
 
 ### Export
 
 - **Per book** (Export button): TSV in a CoNLL-like format, one token per line
-  with lemma, tag, one column per layer (values or BIO spans) and speaker(s);
-  sentence comments include the speaker and review status.
-- **Whole corpus** (library page): JSONL, one sentence per line with speakers.
+  with lemma, tag, one column per layer (values or BIO spans), the speech
+  category (BIO, `N` for narration) and speaker; sentence comments list the
+  speakers and review status.
+- **Whole corpus** (library page): JSONL, one sentence per line with its
+  speakers and speech/thought passages (category, speaker, position, text).
 
 ## Privacy and security
 

@@ -31,13 +31,13 @@ CLIC_INSTALL = ("brew install icu4c pkgconf && PKG_CONFIG_PATH=$(brew --prefix i
 # CLiC region classes -> output layers (one run, several layers; regions of
 # different classes may overlap, so each class group gets its own layer)
 CLIC_OUTPUTS = [
-    {"key": "quotes", "name": "CLiC quotations", "color": "#1864ab", "style": "underline",
+    {"key": "quotes", "name": "CLiC quotations", "color": "#1864ab", "style": "text",
      "regions": {"quote.quote": "quote"},
      "description": "direct speech incl. quotation marks"},
-    {"key": "suspensions", "name": "CLiC suspensions", "color": "#e67700", "style": "underline",
+    {"key": "suspensions", "name": "CLiC suspensions", "color": "#e67700", "style": "dotted",
      "regions": {"quote.suspension.short": "short", "quote.suspension.long": "long"},
      "description": "narrator interruptions inside speech (\u201c…,\u201d said Joe, \u201c…\u201d)"},
-    {"key": "embedded", "name": "CLiC embedded quotations", "color": "#5f3dc4", "style": "underline",
+    {"key": "embedded", "name": "CLiC embedded quotations", "color": "#5f3dc4", "style": "text",
      "regions": {"quote.embedded": "embedded"},
      "description": "quotations inside quotations"},
     {"key": "structure", "name": "CLiC structure", "color": "#495057", "style": "underline",
